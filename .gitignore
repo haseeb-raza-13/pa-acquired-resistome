@@ -1,0 +1,7 @@
+# compiled Python caches
+__pycache__/
+*.pyc
+# editor backups
+*~
+*.swp
+.DS_Store

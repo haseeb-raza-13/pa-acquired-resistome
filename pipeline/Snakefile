@@ -1,0 +1,258 @@
+# Snakemake workflow: P. aeruginosa QC -> AMR profiling -> visualisation-ready tables
+#
+#   conda run -n pa_smk snakemake -s pipeline/Snakefile --cores 18 --dry-run
+#   conda run -n pa_smk snakemake -s pipeline/Snakefile --cores 18
+#
+# This is the canonical, reproducible description of the workflow: the DAG, the inputs
+# and outputs of every step, and the exact shell command each step runs. It calls the
+# same stage scripts documented in README.md, so there is one implementation, not two.
+#
+# Per-genome steps (staging, AMRFinderPlus, RGI) are real per-genome rules, so Snakemake
+# schedules them across cores and re-runs only what is missing. Steps that are already
+# internally parallel and batched (QUAST, Mash/fastANI, CheckM2) are single rules that
+# hand off to their stage script.
+#
+# The isolate list is read from the metadata CSV at parse time - no checkpoint needed,
+# because the set of genomes is fixed and known before the workflow starts.
+
+import csv
+import os
+
+configfile: "pipeline/config.yaml"
+
+WIN_PROJECT = config["win_project"]
+WORK        = config["work"]
+METADATA    = config["metadata_csv"]
+PDG_RAW     = config["pdg_raw_tsv"]
+FASTA_GZ    = config["fasta_gz_src"]
+PIPE        = config["pipeline_dir"]
+
+FASTA   = f"{WORK}/fasta"
+RESULTS = f"{WORK}/results"
+FIGURES = f"{WORK}/figures"
+
+CONDA_RUN = f'source {config["conda_sh"]} && conda activate'
+
+with open(METADATA, encoding="utf-8") as fh:
+    _rows = list(csv.DictReader(fh))
+ISOLATES = [r["pdg_isolate_acc"] for r in _rows]
+GZ_OF    = {r["pdg_isolate_acc"]: os.path.join(FASTA_GZ, r["fasta_file"]) for r in _rows}
+
+wildcard_constraints:
+    iso = r"PDT\d+\.\d+"
+
+
+rule all:
+    input:
+        f"{RESULTS}/master_metadata.csv",
+        f"{RESULTS}/amr_ready_dataset.csv",
+        f"{RESULTS}/amr_master_long.tsv",
+        f"{RESULTS}/amr_binary_matrix.tsv",
+        f"{RESULTS}/amr_summary_report.txt",
+        f"{RESULTS}/ast_concordance_report.txt",
+        f"{FIGURES}/01_gene_class_frequency.png",
+
+
+# ---------------------------------------------------------------- staging
+rule stage_fasta:
+    """Decompress one assembly to the Linux disk, renamed to its isolate id."""
+    input:  lambda w: GZ_OF[w.iso]
+    output: f"{FASTA}/{{iso}}.fna"
+    shell:  "gunzip -c {input} > {output}"
+
+
+rule genome_list:
+    input:  expand(f"{FASTA}/{{iso}}.fna", iso=ISOLATES)
+    output: f"{WORK}/genome_list.txt"
+    shell:  "ls {FASTA}/*.fna | sort > {output}"
+
+
+# ---------------------------------------------------------------- QC measurement
+rule assembly_stats:
+    input:  f"{WORK}/genome_list.txt"
+    output: f"{RESULTS}/assembly_stats_quast.tsv"
+    threads: 8
+    shell:  "PA_THREADS={threads} bash {PIPE}/02_assembly_stats.sh"
+
+
+rule species_ani:
+    input:  f"{WORK}/genome_list.txt"
+    output: f"{RESULTS}/species_ani.tsv"
+    threads: 8
+    shell:  "PA_THREADS={threads} bash {PIPE}/03_species_ani.sh"
+
+
+rule mlst:
+    input:  f"{WORK}/genome_list.txt"
+    output: f"{RESULTS}/mlst.tsv"
+    threads: 6
+    shell:  "PA_PARALLEL={threads} bash {PIPE}/05_mlst.sh"
+
+
+rule qc_filter_provisional:
+    """QC on what is measured so far; CheckM2 may still be running (PASS_PROVISIONAL)."""
+    input:
+        f"{RESULTS}/assembly_stats_quast.tsv",
+        f"{RESULTS}/species_ani.tsv",
+    output:
+        f"{RESULTS}/qc_status.tsv",
+        f"{RESULTS}/pass_genomes.txt",
+    shell:
+        "source {PIPE}/config.sh && python3 {PIPE}/07_qc_filter.py {RESULTS}"
+
+
+# ---------------------------------------------------------------- AMR calling
+rule amrfinder_one:
+    """AMRFinderPlus on one genome. --organism enables the P. aeruginosa point screen."""
+    input:  f"{FASTA}/{{iso}}.fna"
+    output: f"{WORK}/amrfinder/{{iso}}.tsv"
+    threads: 1
+    shell:
+        "{CONDA_RUN} " + config["env_typing"] + " && "
+        "amrfinder --nucleotide {input} --organism Pseudomonas_aeruginosa --plus "
+        "--name {wildcards.iso} --threads 1 --output {output}"
+
+
+def amrfinder_targets(wildcards):
+    """Only QC-passing genomes are worth calling AMR on."""
+    pass_file = checkpoints.qc_gate.get(**wildcards).output[0]
+    with open(pass_file) as fh:
+        isos = [os.path.basename(l.strip())[:-4] for l in fh if l.strip()]
+    return expand(f"{WORK}/amrfinder/{{iso}}.tsv", iso=isos)
+
+
+checkpoint qc_gate:
+    input:  f"{RESULTS}/pass_genomes.txt"
+    output: f"{WORK}/.qc_gate_pass_list.txt"
+    shell:  "cp {input} {output}"
+
+
+rule amrfinder_collate:
+    input:  amrfinder_targets
+    output:
+        f"{RESULTS}/amr_hits_long.tsv",
+        f"{RESULTS}/amr_by_isolate.tsv",
+        f"{RESULTS}/provenance_amrfinder.tsv",
+    shell:
+        "bash {PIPE}/06_amrfinder.sh {RESULTS}/pass_genomes.txt"
+
+
+# ---------------------------------------------------------------- dereplication
+rule dereplicate:
+    input:
+        f"{RESULTS}/pass_genomes.txt",
+        f"{RESULTS}/qc_status.tsv",
+    output:
+        f"{RESULTS}/dereplication.tsv",
+        f"{RESULTS}/representative_genomes.txt",
+    threads: 8
+    shell:  "PA_THREADS={threads} bash {PIPE}/08_dereplicate.sh"
+
+
+# ---------------------------------------------------------------- completeness
+rule checkm2:
+    """Slowest step (~45 h for 16k). Representatives are scored first."""
+    input:  f"{RESULTS}/representative_genomes.txt"
+    output: f"{RESULTS}/checkm2.tsv"
+    threads: 8
+    shell:  "PA_THREADS={threads} bash {PIPE}/04_checkm2.sh {input}"
+
+
+# ---------------------------------------------------------------- RGI / CARD
+rule rgi_one:
+    input:  f"{FASTA}/{{iso}}.fna"
+    output: f"{WORK}/rgi/{{iso}}.txt"
+    threads: 1
+    params: card = f"{WORK}/card"
+    shell:
+        "{CONDA_RUN} " + config["env_rgi"] + " && cd {params.card} && "
+        "rgi main --input_sequence {input} --output_file {WORK}/rgi/{wildcards.iso} "
+        "--input_type contig --local --clean --num_threads 1"
+
+
+def rgi_targets(wildcards):
+    rep_file = checkpoints.rep_gate.get(**wildcards).output[0]
+    with open(rep_file) as fh:
+        isos = [os.path.basename(l.strip())[:-4] for l in fh if l.strip()]
+    return expand(f"{WORK}/rgi/{{iso}}.txt", iso=isos)
+
+
+checkpoint rep_gate:
+    input:  f"{RESULTS}/representative_genomes.txt"
+    output: f"{WORK}/.rep_gate_list.txt"
+    shell:  "cp {input} {output}"
+
+
+rule rgi_done:
+    input:  rgi_targets
+    output: touch(f"{WORK}/.rgi_complete")
+
+
+# ---------------------------------------------------------------- phylogeny
+rule phylogeny:
+    input:
+        f"{RESULTS}/representative_genomes.txt",
+        f"{RESULTS}/mlst.tsv",
+        f"{RESULTS}/dereplication.tsv",
+    output: f"{RESULTS}/collection_mashtree.newick"
+    threads: 12
+    shell:  "PA_THREADS={threads} bash {PIPE}/14_phylogeny.sh"
+
+
+# ---------------------------------------------------------------- tables
+rule amr_tables:
+    input:
+        f"{RESULTS}/amr_hits_long.tsv",
+        f"{RESULTS}/dereplication.tsv",
+        f"{RESULTS}/mlst.tsv",
+        f"{WORK}/.rgi_complete",
+    output:
+        f"{RESULTS}/amr_master_long.tsv",
+        f"{RESULTS}/amr_binary_matrix.tsv",
+        f"{RESULTS}/amr_isolate_profiles.tsv",
+    shell:
+        "python3 {PIPE}/12_amr_tables.py {RESULTS} {WORK}/rgi {METADATA}"
+
+
+rule amr_summaries:
+    input:  f"{RESULTS}/amr_isolate_profiles.tsv"
+    output:
+        f"{RESULTS}/amr_summary_report.txt",
+        f"{RESULTS}/amr_by_country.tsv",
+        f"{RESULTS}/amr_by_sequence_type.tsv",
+    shell:  "python3 {PIPE}/13_amr_summaries.py {RESULTS}"
+
+
+rule ast_concordance:
+    """Genotype vs measured phenotype - deliberately separate from every other table."""
+    input:  f"{RESULTS}/amr_master_long.tsv"
+    output:
+        f"{RESULTS}/ast_concordance_report.txt",
+        f"{RESULTS}/ast_phenotypes.tsv",
+    shell:  "python3 {PIPE}/16_ast_concordance.py {RESULTS} {PDG_RAW}"
+
+
+rule master_table:
+    input:
+        f"{RESULTS}/qc_status.tsv",
+        f"{RESULTS}/mlst.tsv",
+        f"{RESULTS}/amr_by_isolate.tsv",
+        f"{RESULTS}/dereplication.tsv",
+        f"{RESULTS}/checkm2.tsv",
+    output:
+        f"{RESULTS}/master_metadata.csv",
+        f"{RESULTS}/amr_ready_dataset.csv",
+    shell:
+        "python3 {PIPE}/10_master_table.py {METADATA} {RESULTS} {output[0]}"
+
+
+rule figures:
+    input:
+        f"{RESULTS}/amr_isolate_profiles.tsv",
+        f"{RESULTS}/amr_by_country.tsv",
+        f"{RESULTS}/collection_mashtree.newick",
+    output:
+        f"{FIGURES}/01_gene_class_frequency.png",
+    shell:
+        "{CONDA_RUN} " + config["env_r"] + " && "
+        "Rscript {PIPE}/15_figures.R {RESULTS} {FIGURES}"

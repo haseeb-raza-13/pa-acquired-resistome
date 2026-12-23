@@ -1,0 +1,22 @@
+# Paths and environments for the Snakemake workflow.
+# Mirrors config.sh, which remains the source of truth for the shell stages
+# (thresholds, thread counts, references).
+
+win_project:  "/path/to/pa_genomics"
+pipeline_dir: "/path/to/pa_genomics/pipeline"
+work:         "/path/to/pa_work"
+
+metadata_csv: "/path/to/pa_genomics/P_aeruginosa_global_isolates.csv"
+pdg_raw_tsv:  "/path/to/pa_genomics/raw/PDG000000036.1791.amr.metadata.tsv"
+fasta_gz_src: "/path/to/pa_genomics/fasta"
+
+conda_sh:     "/path/to/miniforge3/etc/profile.d/conda.sh"
+
+env_qc:       "pa_qc"        # quast, seqkit, fastANI, minimap2
+env_checkm2:  "pa_checkm2"   # checkm2
+env_typing:   "pa_typing"    # amrfinder, mash
+env_mlst:     "pa_mlst"      # mlst
+env_snippy:   "pa_snippy"    # snippy, snippy-core
+env_rgi:      "pa_rgi"       # rgi (CARD)
+env_tree:     "pa_tree"      # mashtree, fasttree
+env_r:        "pa_stats"         # ggplot2, ComplexHeatmap, ggtree, ape
